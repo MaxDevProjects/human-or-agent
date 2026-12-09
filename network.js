@@ -1,4 +1,4 @@
-/* LingoLab v0.2. No network request without explicit opt-in. */
+/* LingoLab v0.3. No network request without explicit opt-in. */
 const DEFAULT_WORKER = ""; // Optional: set deployed https://....workers.dev URL here.
 const netKey = "lingolab.worker.v1";
 function cleanNetwork(v) {
@@ -28,7 +28,7 @@ function setupNetwork(){
     if(!$("netConsent").checked)$("rawIp").checked=false;
   };
 }
-async function collectNetwork(){
+async function collectNetwork(sessionId){
   if(!$("netConsent").checked)return null;
   const includeIp=$("rawIp").checked;
   const browser={platform:navigator.userAgentData?.platform||navigator.platform,
@@ -40,13 +40,13 @@ async function collectNetwork(){
     const url=endpoint($("workerUrl").value);
     try{localStorage.setItem(netKey,new URL(url).origin)}catch{}
     const response=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({consent:true,includeIp}),credentials:"omit",cache:"no-store",
+      body:JSON.stringify({consent:true,includeIp,sessionId}),credentials:"omit",cache:"no-store",
       redirect:"error",signal:controller.signal});
     if(!response.ok)throw Error("HTTP "+response.status);
     const payload=await response.json();
-    if(payload.version!==1)throw Error("Version API inconnue");
+    if(![1,2].includes(payload.version))throw Error("Version API inconnue");
     $("netStatus").textContent="Mesure réseau reçue.";
-    return cleanNetwork({...payload,ip:includeIp?payload.ip:null,...browser,status:"ok"});
+    return {...cleanNetwork({...payload,ip:includeIp?payload.ip:null,...browser,status:"ok"}),receipt:cleanReceipt(payload.receipt)};
   }catch(e){
     $("netStatus").textContent="Mesure réseau indisponible : "+e.message+". La leçon peut continuer.";
     return cleanNetwork({...browser,status:"unavailable"});
@@ -71,4 +71,40 @@ function showNetwork(s){
     ["Agent signé (signal Cloudflare)",n.signedAgent],["Bot vérifié (signal Cloudflare)",n.verifiedBot]
   ]:[["Statut","Non mesuré"]];
   for(const [key,value] of fields){const p=document.createElement("p");p.className="note";p.textContent=key+" : "+(value===null||value===undefined?"Non disponible":String(value));area.append(p)}
+  receiptControls(s,area);
+}
+
+function cleanReceipt(r){
+  return r&&typeof r.payload==="string"&&r.payload.length<=8000&&typeof r.mac==="string"&&/^[0-9a-f]{64}$/.test(r.mac)?{payload:r.payload,mac:r.mac}:null;
+}
+function cleanImportedNetwork(v){
+  const n=cleanNetwork(v);
+  return n?{...n,receipt:cleanReceipt(v.receipt)}:null;
+}
+async function verifyReceipt(s,button,status){
+  if(!s.network?.receipt){status.textContent="Aucun reçu signé.";return}
+  button.disabled=true;status.textContent="Vérification en cours…";
+  const ctl=new AbortController();const timeout=setTimeout(()=>ctl.abort(),8000);
+  try{
+    const url=new URL(endpoint($("workerUrl").value));url.pathname="/verify";
+    const receipt=s.network.receipt;
+    const r=await fetch(url.href,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({receipt,sessionId:s.id}),credentials:"omit",cache:"no-store",redirect:"error",signal:ctl.signal});
+    if(!r.ok)throw Error("HTTP "+r.status);
+    const result=await r.json();
+    if(result.valid!==true){status.textContent="Reçu non validé par le Worker.";return}
+    const signed=cleanNetwork({...JSON.parse(receipt.payload).observation,status:"ok"});
+    const fields=["ip","ipVersion","asn","organization","country","userAgent","httpProtocol","signatureHeadersPresent","signedAgent","verifiedBot"];
+    const same=fields.every(k=>signed[k]===s.network[k]);
+    status.textContent=same?"Reçu valide ; valeurs réseau concordantes. Comportement et profil non authentifiés.":"Reçu valide, mais les valeurs réseau affichées diffèrent du reçu.";
+  }catch(e){status.textContent="Vérification indisponible : "+e.message}
+  finally{clearTimeout(timeout);button.disabled=false}
+}
+function receiptControls(s,area){
+  const p=document.createElement("p");p.className="note";
+  p.textContent=s.network?.receipt?"Reçu serveur présent, non vérifié. La vérification renvoie le reçu (IP éventuelle comprise) au Worker configuré.":"Pas de reçu signé (ancien export, absence de secret ou mesure désactivée).";
+  area.append(p);
+  if(s.network?.receipt){
+    const b=document.createElement("button");b.textContent="Vérifier le reçu serveur";
+    b.onclick=()=>verifyReceipt(s,b,p);area.append(b);
+  }
 }
